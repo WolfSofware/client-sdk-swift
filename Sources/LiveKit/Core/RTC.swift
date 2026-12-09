@@ -201,8 +201,13 @@ extension RTC {
         LKRTCInitializeSSL()
 
         // WARP SPED (DTLS in STUN); SNAP is on `LKRTCConfiguration.liveKitDefault()`.
-        // Both engage only when the server negotiates them.
-        LKRTCPeerConnectionFactory.configureFieldTrials("\(kLKRTCFieldTrialIceHandshakeDtlsKey)/\(kLKRTCFieldTrialEnabledValue)/")
+        // FlexFEC-03: offered and sent for video, repaired by the server with
+        // rtc.flexfec.upstream_enabled; WebRTC skips it for simulcast.
+        // All engage only when the server negotiates them.
+        LKRTCPeerConnectionFactory.configureFieldTrials(
+            "\(kLKRTCFieldTrialIceHandshakeDtlsKey)/\(kLKRTCFieldTrialEnabledValue)/" +
+                "WebRTC-FlexFEC-03/Enabled/WebRTC-FlexFEC-03-Advertised/Enabled/"
+        )
 
         Room.log("Initializing PeerConnectionFactory...")
 
@@ -250,6 +255,15 @@ extension RTC {
 
     static func createAudioSource(_ constraints: LKRTCMediaConstraints?) -> LKRTCAudioSource {
         blocking { peerConnectionFactory.audioSource(with: constraints) }
+    }
+
+    static func createExternalAudioSource(sampleRate: Int, channels: Int, queueSizeMs: Int,
+                                          audioProcessing: Bool) -> LKRTCCustomAudioSource?
+    {
+        blocking { peerConnectionFactory.customAudioSource(withSampleRate: Int32(sampleRate),
+                                                           channels: UInt(channels),
+                                                           queueSizeMs: Int32(queueSizeMs),
+                                                           audioProcessing: audioProcessing) }
     }
 
     static func createAudioTrack(source: LKRTCAudioSource) -> LKRTCAudioTrack {

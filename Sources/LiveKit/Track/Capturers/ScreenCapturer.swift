@@ -49,6 +49,14 @@ public class ScreenCapturer: VideoCapturer, @unchecked Sendable {
     }
 
     let _screenCapturerState = StateSync(State())
+    private let streamStoppedHandler = StateSync<(@Sendable (NSError) -> Void)?>(nil)
+
+    /// Called only when ScreenCaptureKit ends the active stream, with its original error.
+    /// Set before publishing the track; the handler runs off the main actor.
+    public var onStreamStopped: (@Sendable (NSError) -> Void)? {
+        get { streamStoppedHandler.read { $0 } }
+        set { streamStoppedHandler.mutate { $0 = newValue } }
+    }
 
     /// The active `SCStream` while capturing, otherwise `nil`.
     var scStream: SCStream? { _screenCapturerState.read { $0.scStream } }
@@ -71,19 +79,32 @@ public class ScreenCapturer: VideoCapturer, @unchecked Sendable {
         return stream
     }
 
-    /// Stops and releases the active stream, if any.
+    /// Stops and releases only the stream we still own.
     func teardownStream() async {
-        guard let stream = _screenCapturerState.read({ $0.scStream }) else { return }
-
-        // A stream the user stopped from system UI is already gone, which `stopCapture()` reports
-        // as an error. Releasing it is still the right outcome, so don't abort the teardown.
+        guard let stream = takeStream() else { return }
         try? await stream.stopCapture()
+        removeOutputs(from: stream)
+    }
+
+    private func takeStream(matching expected: SCStream? = nil) -> SCStream? {
+        _screenCapturerState.mutate { state in
+            guard let stream = state.scStream, expected == nil || stream === expected else { return nil }
+            state.scStream = nil
+            state.requestedFormat = nil
+            return stream
+        }
+    }
+
+    private func removeOutputs(from stream: SCStream) {
         try? stream.removeStreamOutput(self, type: .screen)
         if options.appAudio, #available(macOS 13.0, *) {
             try? stream.removeStreamOutput(self, type: .audio)
         }
+    }
 
-        _screenCapturerState.mutate { $0.scStream = nil }
+    private func finishSystemStop() async throws {
+        // ScreenCaptureKit already stopped the stream. Only reset VideoCapturer.
+        try await super.stopCapture()
     }
 
     // Common capture func
@@ -193,10 +214,14 @@ public class ScreenCapturer: VideoCapturer, @unchecked Sendable {
 
 @available(macOS 12.3, iOS 27.0, *)
 extension ScreenCapturer: SCStreamDelegate {
-    public func stream(_: SCStream, didStopWithError error: any Error) {
+    public func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        guard let stopped = takeStream(matching: stream) else { return }
+        let handler = onStreamStopped
         log("Stream stopped with error: \(error)", .error)
-        Task.discarding { [weak self] in
-            try await self?.stopCapture()
+        Task { [weak self] in
+            self?.removeOutputs(from: stopped)
+            try? await self?.finishSystemStop()
+            handler?(error as NSError)
         }
     }
 }
@@ -205,9 +230,10 @@ extension ScreenCapturer: SCStreamDelegate {
 
 @available(macOS 12.3, iOS 27.0, *)
 extension ScreenCapturer: SCStreamOutput {
-    public func stream(_: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                        of outputType: SCStreamOutputType)
     {
+        guard stream === scStream else { return }
         handle(sampleBuffer: sampleBuffer, of: outputType)
     }
 }

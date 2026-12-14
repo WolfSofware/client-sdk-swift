@@ -20,7 +20,44 @@ import CoreVideo
 import Foundation
 @testable import LiveKit
 import LiveKitWebRTC
+import ScreenCaptureKit
 import Testing
+
+@Suite(.timeLimit(.minutes(1)))
+struct ScreenStreamStopTests {
+    private final class Capturer: ScreenCapturer, @unchecked Sendable {
+        let stopCalls = StateSync(0)
+
+        override func stopCapture() async throws -> Bool {
+            stopCalls.mutate { $0 += 1 }
+            await teardownStream()
+            return try await super.stopCapture()
+        }
+    }
+
+    @Test
+    func systemStopDeliversTheActiveStreamsErrorWithoutCallingStopAgain() async throws {
+        let source = RTC.createVideoSource(forScreenShare: true)
+        let capturer = Capturer(delegate: source, options: ScreenShareCaptureOptions())
+        let old = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        let current = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        let (errors, continuation) = AsyncStream<NSError>.makeStream()
+        capturer.onStreamStopped = {
+            continuation.yield($0)
+            continuation.finish()
+        }
+
+        try #require(await capturer.startCapture())
+        capturer._screenCapturerState.mutate { $0.scStream = current }
+        capturer.stream(old, didStopWithError: NSError(domain: SCStreamErrorDomain, code: -3808))
+        capturer.stream(current, didStopWithError: NSError(domain: SCStreamErrorDomain, code: -3821))
+        let error = try #require(await errors.first { _ in true })
+        #expect(error.domain == SCStreamErrorDomain)
+        #expect(error.code == -3821)
+        #expect(capturer.captureState == .stopped)
+        #expect(capturer.stopCalls.copy() == 0)
+    }
+}
 
 /// What WebRTC hands on when it scales a screen frame down by itself (under load, with
 /// maintain-framerate): the part of the raw capture buffer that reaches the encoder.

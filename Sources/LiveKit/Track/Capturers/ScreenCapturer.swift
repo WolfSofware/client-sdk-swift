@@ -215,13 +215,16 @@ public class ScreenCapturer: VideoCapturer, @unchecked Sendable {
 @available(macOS 12.3, iOS 27.0, *)
 extension ScreenCapturer: SCStreamDelegate {
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        guard let stopped = takeStream(matching: stream) else { return }
+        guard let detached = takeStream(matching: stream) else { return }
+        // Only this task removes outputs after claiming the stream.
+        nonisolated(unsafe) let stopped = detached
+        let cause = error as NSError
         let handler = onStreamStopped
-        log("Stream stopped with error: \(error)", .error)
+        log("Stream stopped with error: \(cause)", .error)
         Task { [weak self] in
             self?.removeOutputs(from: stopped)
             try? await self?.finishSystemStop()
-            handler?(error as NSError)
+            handler?(cause)
         }
     }
 }

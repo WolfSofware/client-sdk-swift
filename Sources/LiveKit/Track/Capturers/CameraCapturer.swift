@@ -113,6 +113,13 @@ public class CameraCapturer: VideoCapturer, @unchecked Sendable {
         super.init(delegate: delegate, processor: processor)
         adapter.cameraCapturer = self
 
+        #if os(macOS)
+        // Do not queue stale camera frames ahead of the SDK's latest-frame drain.
+        for case let output as AVCaptureVideoDataOutput in capturer.captureSession.outputs {
+            output.alwaysDiscardsLateVideoFrames = true
+        }
+        #endif
+
         log("isMultitaskingAccessSupported: \(isMultitaskingAccessSupported)", .info)
     }
 
@@ -338,16 +345,12 @@ class VideoCapturerDelegateAdapter: NSObject, LKRTCVideoCapturerDelegate, Loggab
     func capturer(_ capturer: LKRTCVideoCapturer, didCapture frame: LKRTCVideoFrame) {
         guard let cameraCapturer else { return }
 
-        var frame = frame
-        let adaptOutputFormatEnabled = (frame.width != cameraCapturer.options.dimensions.width || frame.height != cameraCapturer.options.dimensions.height)
-        if adaptOutputFormatEnabled, let newFrame = frame.cropAndScaleFromCenter(targetWidth: cameraCapturer.options.dimensions.width,
-                                                                                 targetHeight: cameraCapturer.options.dimensions.height)
-        {
-            frame = newFrame
-        }
-
-        // Pass frame to video source
-        cameraCapturer.capture(frame: frame, capturer: capturer, device: cameraCapturer.device, options: cameraCapturer.options)
+        let (device, options) = cameraCapturer._cameraCapturerState.read { ($0.device, $0.options) }
+        let target = options.dimensions
+        let captureFrame = (frame.width == target.width && frame.height == target.height)
+            ? frame
+            : frame.cropAndScaleFromCenter(targetWidth: target.width, targetHeight: target.height) ?? frame
+        cameraCapturer.capture(frame: captureFrame, capturer: capturer, device: device, options: options)
     }
 }
 

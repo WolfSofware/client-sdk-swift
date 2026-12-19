@@ -130,7 +130,7 @@ extension SampleBufferVideoRenderer: Mirrorable {
 
 /// Produces `CVPixelBuffer`s that match the logical frame geometry expected by
 /// `AVSampleBufferDisplayLayer`, including any WebRTC crop/scale metadata.
-private final class SampleBufferDisplayPixelBufferProvider: @unchecked Sendable, Loggable {
+final class SampleBufferDisplayPixelBufferProvider: @unchecked Sendable, Loggable {
     private struct PoolConfiguration: Equatable {
         let width: Int
         let height: Int
@@ -158,8 +158,9 @@ private final class SampleBufferDisplayPixelBufferProvider: @unchecked Sendable,
     }
 
     private func makePixelBuffer(from buffer: LKRTCCVPixelBuffer) -> CVPixelBuffer? {
+        let requiresScaling = buffer.requiresScaling(toWidth: buffer.width, height: buffer.height)
         // Fast path: the backing CVPixelBuffer already matches the logical frame.
-        if !buffer.requiresCropping(), !buffer.requiresScaling(toWidth: buffer.width, height: buffer.height) {
+        if !requiresScaling, !buffer.requiresCropping() {
             return buffer.pixelBuffer
         }
 
@@ -188,15 +189,14 @@ private final class SampleBufferDisplayPixelBufferProvider: @unchecked Sendable,
             return nil
         }
 
-        let tempBufferSize = Int(buffer.bufferSizeForCroppingAndScaling(toWidth: buffer.width,
-                                                                        height: buffer.height))
+        // WebRTC's NV12 crop-only path copies the visible planes without touching scratch space.
+        let tempBufferSize = requiresScaling ? Int(buffer.bufferSizeForCroppingAndScaling(toWidth: buffer.width,
+                                                                                          height: buffer.height)) : 0
 
         let didCropAndScale: Bool
         if tempBufferSize > 0 {
-            // Allocate scratch space locally so crop/scale work stays outside
-            // the provider lock while keeping the implementation simple.
-            var tempBuffer = [UInt8](repeating: .zero, count: tempBufferSize)
-            didCropAndScale = tempBuffer.withUnsafeMutableBufferPointer {
+            // The NV12 scaler writes its scratch planes before reading them.
+            didCropAndScale = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: tempBufferSize) {
                 buffer.cropAndScale(to: outputPixelBuffer, withTempBuffer: $0.baseAddress)
             }
         } else {

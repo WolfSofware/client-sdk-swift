@@ -100,16 +100,56 @@ struct ScreenStreamStopTests {
 
     @Test("a screen frame keeps the whole content when WebRTC scales it down")
     func screenFrameKeepsTheWholeContent() throws {
-        let (buffer, target) = try ScreenCapturer.frameBuffer(rawBuffer(),
-                                                              contentRect: CGRect(x: 0, y: 0, width: 200, height: 100),
-                                                              scaleFactor: 2,
-                                                              maxDimension: 100)
+        let raw = try rawBuffer()
+        let (buffer, target) = try #require(ScreenCapturer.frameBuffer(raw,
+                                                                      contentRect: CGRect(x: 0, y: 0, width: 200, height: 100),
+                                                                      scaleFactor: 2,
+                                                                      maxDimension: 100))
         #expect(target.width == 100 && target.height == 50, "the cap keeps the content's aspect ratio")
         // Under load WebRTC goes below our cap: half of it here.
         let out = try #require(delivered(buffer, cappedAt: target.width / 2, target.height / 2))
         // Even-size alignment may trim a few rows; a corner would be half of each side.
         #expect(out.cropWidth >= 380 && out.cropHeight >= 180, "the whole content, not a corner")
         #expect(out.width <= 50 && out.height <= 25, "scaled down by WebRTC")
+    }
+
+    @Test
+    func captureSurfacesPreserveDisplayAspectRatioAndAllowWindowResize() {
+        let retina = Dimensions(width: 2940, height: 1912)
+        let display = MacOSScreenCapturer.captureSize(retina, maxDimension: 1920, isDisplay: true)
+        #expect(display == Dimensions(width: 1920, height: 1248))
+        let portrait = MacOSScreenCapturer.captureSize(retina.swapped(), maxDimension: 1920, isDisplay: true)
+        #expect(portrait == display.swapped())
+        #expect(MacOSScreenCapturer.captureSize(retina, maxDimension: 3840, isDisplay: true) == retina)
+
+        let windowCanvas = Dimensions(width: 2940, height: 1912)
+        let window = MacOSScreenCapturer.captureSize(windowCanvas, maxDimension: 1920, isDisplay: false)
+        #expect(window == Dimensions(width: 1920, height: 1912))
+        #expect(MacOSScreenCapturer.captureSize(windowCanvas, maxDimension: 3840, isDisplay: false) == windowCanvas)
+    }
+
+    @Test
+    func downscaledWindowKeepsItsOffsetAndResizedAspectRatio() throws {
+        let raw = try rawBuffer()
+        // The output surface is 400×200. SCK reports its already-downscaled content in points.
+        let (wide, target) = try #require(ScreenCapturer.frameBuffer(raw,
+                                                                    contentRect: CGRect(x: 20, y: 10, width: 160, height: 80),
+                                                                    scaleFactor: 2,
+                                                                    maxDimension: 320))
+        let deliveredWide = try #require(delivered(wide, cappedAt: 160, 80))
+        #expect(target == Dimensions(width: 320, height: 160))
+        #expect(deliveredWide.width == 160 && deliveredWide.height == 80)
+        #expect(CVPixelVideoBuffer(rtcCVPixelBuffer: deliveredWide).contentRect == CGRect(x: 40, y: 20, width: 320, height: 160))
+
+        let (tall, _) = try #require(ScreenCapturer.frameBuffer(raw,
+                                                                contentRect: CGRect(x: 70, y: 5, width: 45, height: 90),
+                                                                scaleFactor: 2,
+                                                                maxDimension: 320))
+        #expect(CVPixelVideoBuffer(rtcCVPixelBuffer: tall).contentRect == CGRect(x: 140, y: 10, width: 90, height: 180))
+        let deliveredTall = try #require(delivered(tall, cappedAt: 48, 96))
+        #expect(deliveredTall.width <= 48 && deliveredTall.height <= 96)
+        #expect(abs(2 * deliveredTall.width - deliveredTall.height) <= 2)
+        #expect(deliveredTall.cropWidth == 90 && deliveredTall.cropHeight == 180)
     }
 }
 

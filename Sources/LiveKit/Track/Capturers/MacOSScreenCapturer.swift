@@ -70,17 +70,19 @@ public class MacOSScreenCapturer: ScreenCapturer, @unchecked Sendable {
 
         let configuration = SCStreamConfiguration()
 
-        // A display is captured at its own backing size: sizing every source by the main
-        // display shrank an external display bigger than it, or stretched a smaller one.
+        let isDisplay = captureSource is MacOSDisplay
+        let backingSize: Dimensions
         if let display = captureSource as? MacOSDisplay, let mode = CGDisplayCopyDisplayMode(display.displayID) {
-            configuration.width = mode.pixelWidth
-            configuration.height = mode.pixelHeight
+            backingSize = Dimensions(width: Int32(mode.pixelWidth), height: Int32(mode.pixelHeight))
         } else {
-            let mainDisplay = CGMainDisplayID()
-            // try to capture in max resolution
-            configuration.width = CGDisplayPixelsWide(mainDisplay) * 2
-            configuration.height = CGDisplayPixelsHigh(mainDisplay) * 2
+            let displayID = (captureSource as? MacOSDisplay)?.displayID ?? CGMainDisplayID()
+            let multiplier = isDisplay ? 1 : 2
+            backingSize = Dimensions(width: Int32(CGDisplayPixelsWide(displayID) * multiplier),
+                                     height: Int32(CGDisplayPixelsHigh(displayID) * multiplier))
         }
+        let size = Self.captureSize(backingSize, maxDimension: options.dimensions.max, isDisplay: isDisplay)
+        configuration.width = Int(size.width)
+        configuration.height = Int(size.height)
 
         configuration.scalesToFit = false
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(options.fps))
@@ -97,6 +99,15 @@ public class MacOSScreenCapturer: ScreenCapturer, @unchecked Sendable {
         try await stream.startCapture()
 
         return true
+    }
+
+    static func captureSize(_ backingSize: Dimensions, maxDimension: Int32, isDisplay: Bool) -> Dimensions {
+        let limit = max(2, maxDimension & ~1)
+        if isDisplay {
+            return backingSize.max <= limit ? backingSize : backingSize.aspectFit(size: limit).toEncodeSafeDimensions()
+        }
+        // A window can resize in either direction. Bound the surface, not its starting aspect ratio.
+        return Dimensions(width: min(backingSize.width, limit), height: min(backingSize.height, limit))
     }
 
     override public func stopCapture() async throws -> Bool {

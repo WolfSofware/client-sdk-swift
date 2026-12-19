@@ -115,10 +115,11 @@ public class ScreenCapturer: VideoCapturer, @unchecked Sendable {
         let timeStamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let timeStampNs = Int64(CMTimeGetSeconds(timeStamp) * Double(NSEC_PER_SEC))
 
-        let (rtcPixelBuffer, targetDimensions) = Self.frameBuffer(pixelBuffer,
-                                                                  contentRect: contentRect,
-                                                                  scaleFactor: scaleFactor,
-                                                                  maxDimension: options.dimensions.max)
+        guard let (rtcPixelBuffer, targetDimensions) = Self.frameBuffer(pixelBuffer,
+                                                                         contentRect: contentRect,
+                                                                         scaleFactor: scaleFactor,
+                                                                         maxDimension: options.dimensions.max)
+        else { return }
         let formatChanged = _screenCapturerState.mutate {
             guard $0.requestedFormat != targetDimensions else { return false }
             $0.requestedFormat = targetDimensions
@@ -137,27 +138,32 @@ public class ScreenCapturer: VideoCapturer, @unchecked Sendable {
 
     /// The content of a captured frame for WebRTC, and the size to cap it to.
     ///
-    /// The buffer is only cropped to the content, never pre-scaled: WebRTC applies its own
-    /// crop coordinates (taken in the adapted frame's space) to the raw buffer when it scales
-    /// down under load, so a pre-scaled buffer would encode only a corner of the screen. The
-    /// cap goes to WebRTC's adapter instead, with the content's aspect ratio, which keeps it
-    /// from cropping the edges. See `VideoCapturer.requestOutputFormat`.
+    /// ScreenCaptureKit reports the content rect in output-surface points, even when it scaled
+    /// down the source. Convert to pixels using only scaleFactor, not contentScale.
     static func frameBuffer(_ pixelBuffer: CVPixelBuffer,
                             contentRect: CGRect,
                             scaleFactor: CGFloat,
-                            maxDimension: Int32) -> (LKRTCCVPixelBuffer, Dimensions)
+                            maxDimension: Int32) -> (LKRTCCVPixelBuffer, Dimensions)?
     {
-        // Even sizes: the encoder takes the crop as is when no scaling is needed.
-        let content = Dimensions(width: Int32((contentRect.width * scaleFactor).rounded(.down)) & ~1,
-                                 height: Int32((contentRect.height * scaleFactor).rounded(.down)) & ~1)
-        let target = content.aspectFit(size: maxDimension).toEncodeSafeDimensions()
+        let surface = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
+        let rect = contentRect.applying(CGAffineTransform(scaleX: scaleFactor, y: scaleFactor)).intersection(surface)
+        guard !rect.isEmpty else { return nil }
+
+        // Match NV12's chroma alignment and clamp rounding at the surface edges.
+        let x = Int32(rect.minX.rounded()) & ~1
+        let y = Int32(rect.minY.rounded()) & ~1
+        let width = (Int32(rect.maxX.rounded()) & ~1) - x
+        let height = (Int32(rect.maxY.rounded()) & ~1) - y
+        guard width > 0, height > 0 else { return nil }
+        let target = Dimensions(width: width, height: height).aspectFit(size: maxDimension).toEncodeSafeDimensions()
+        // The adapted size must match the crop. WebRTC may crop/scale again under load.
         let buffer = LKRTCCVPixelBuffer(pixelBuffer: pixelBuffer,
-                                        adaptedWidth: content.width,
-                                        adaptedHeight: content.height,
-                                        cropWidth: content.width,
-                                        cropHeight: content.height,
-                                        cropX: Int32(contentRect.origin.x * scaleFactor),
-                                        cropY: Int32(contentRect.origin.y * scaleFactor))
+                                        adaptedWidth: width,
+                                        adaptedHeight: height,
+                                        cropWidth: width,
+                                        cropHeight: height,
+                                        cropX: x,
+                                        cropY: y)
         return (buffer, target)
     }
 
@@ -199,10 +205,8 @@ public class ScreenCapturer: VideoCapturer, @unchecked Sendable {
                   let status = SCFrameStatus(rawValue: statusRawValue),
                   status == .complete else { return }
 
-            // Retrieve the content rectangle, scale, and scale factor.
-            guard let contentRectDict = attachments[.contentRect],
-                  let contentRect = CGRect(dictionaryRepresentation: contentRectDict as! CFDictionary), // swiftlint:disable:this force_cast
-                  // let contentScale = attachments[.contentScale] as? CGFloat,
+            guard let contentRectDict = attachments[.contentRect] as? NSDictionary,
+                  let contentRect = CGRect(dictionaryRepresentation: contentRectDict as CFDictionary),
                   let scaleFactor = attachments[.scaleFactor] as? CGFloat else { return }
 
             capture(sampleBuffer, contentRect: contentRect, scaleFactor: scaleFactor)

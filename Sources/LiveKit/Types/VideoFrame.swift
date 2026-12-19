@@ -39,6 +39,12 @@ public class CVPixelVideoBuffer: VideoBuffer, RTCCompatibleVideoBuffer {
         _rtcType.pixelBuffer
     }
 
+    /// Visible pixels within ``pixelBuffer``, measured from the top left.
+    public var contentRect: CGRect {
+        CGRect(x: Int(_rtcType.cropX), y: Int(_rtcType.cropY),
+               width: Int(_rtcType.cropWidth), height: Int(_rtcType.cropHeight))
+    }
+
     /// Wraps an existing pixel buffer without copying it.
     public init(pixelBuffer: CVPixelBuffer) {
         _rtcType = LKRTCCVPixelBuffer(pixelBuffer: pixelBuffer)

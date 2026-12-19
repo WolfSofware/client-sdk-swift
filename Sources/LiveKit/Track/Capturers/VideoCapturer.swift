@@ -78,16 +78,19 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         var startStopCounter: Int = 0
         var dimensions: Dimensions?
         weak var processor: VideoProcessor?
-        var isFrameProcessingBusy: Bool = false
+        var captureGeneration: UInt64 = 0
+        var isDrainingFrames = false
+        var pendingCapture: Capture?
         var repeatsLastFrameWhileIdle = false
-        var lastCapture: LastCapture?
+        var lastCapture: Capture?
+        var hasFreshCapture = false
     }
 
-    struct LastCapture {
+    struct Capture {
         let frame: LKRTCVideoFrame
         let capturer: LKRTCVideoCapturer
+        let device: AVCaptureDevice?
         let options: VideoCaptureOptions
-        var isFresh = true
     }
 
     private let idleRepeatTimer = AsyncTimer(interval: 1)
@@ -107,13 +110,16 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         set { _state.mutate { $0.processor = newValue } }
     }
 
-    func set(dimensions newValue: Dimensions?) {
-        let didUpdate = _state.mutate {
-            let oldDimensions = $0.dimensions
-            $0.dimensions = newValue
+    @discardableResult
+    func set(dimensions newValue: Dimensions?, forGeneration generation: UInt64? = nil) -> Bool {
+        let didUpdate = _state.mutateWithoutObservation { state -> Bool? in
+            if let generation, generation != state.captureGeneration { return nil }
+            let oldDimensions = state.dimensions
+            state.dimensions = newValue
             return newValue != oldDimensions
         }
 
+        guard let didUpdate else { return false }
         if didUpdate {
             delegates.notify { $0.capturer?(self, didUpdate: newValue) }
 
@@ -124,6 +130,7 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
                 dimensionsCompleter.reset()
             }
         }
+        return true
     }
 
     public var captureState: CapturerState {
@@ -187,16 +194,18 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
     @objc
     @discardableResult
     public func stopCapture() async throws -> Bool {
-        let didStop = _state.mutate {
-            // Counter was already 0, so did NOT stop capturing with this call
-            if $0.startStopCounter <= 0 {
-                return false
-            }
-            $0.startStopCounter -= 1
-            return $0.startStopCounter <= 0
+        let stoppedGeneration = _state.mutate { state -> UInt64? in
+            guard state.startStopCounter > 0 else { return nil }
+            state.startStopCounter -= 1
+            guard state.startStopCounter == 0 else { return nil }
+            state.captureGeneration &+= 1
+            state.pendingCapture = nil
+            state.lastCapture = nil
+            state.hasFreshCapture = false
+            return state.captureGeneration
         }
 
-        guard didStop else {
+        guard let stoppedGeneration else {
             // Already stopped
             return false
         }
@@ -206,9 +215,7 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         }
 
         idleRepeatTimer.cancel()
-        _state.mutate { $0.lastCapture = nil }
-
-        set(dimensions: nil)
+        set(dimensions: nil, forGeneration: stoppedGeneration)
 
         return true
     }
@@ -328,56 +335,66 @@ extension VideoCapturer {
                           device: AVCaptureDevice?,
                           options: VideoCaptureOptions)
     {
-        let isBusy = _state.mutate {
-            if $0.repeatsLastFrameWhileIdle {
-                $0.lastCapture = LastCapture(frame: frame, capturer: capturer, options: options)
+        let schedule = _state.mutateWithoutObservation { state in
+            // A buffer track can be primed before publishing.
+            guard state.startStopCounter > 0 || self is BufferCapturer else { return false }
+            let capture = Capture(frame: frame, capturer: capturer, device: device, options: options)
+            state.pendingCapture = capture
+            if state.repeatsLastFrameWhileIdle {
+                state.lastCapture = capture
+                state.hasFreshCapture = true
             }
-            return $0.isFrameProcessingBusy
+            guard !state.isDrainingFrames else { return false }
+            state.isDrainingFrames = true
+            return true
         }
-        if isBusy {
-            log("Frame processing hasn't completed yet, skipping frame...", .warning)
-            return
-        }
+        if schedule { drainFrames() }
+    }
 
-        // LKRTCVideoCapturer is a non-Sendable token handed straight back to the delegate.
-        nonisolated(unsafe) let capturer = capturer
+    private func drainFrames() {
         processingQueue.async { [weak self] in
             guard let self else { return }
-
-            // Mark as frame processing busy.
-            _state.mutate { $0.isFrameProcessingBusy = true }
-            defer {
-                self._state.mutate { $0.isFrameProcessingBusy = false }
-            }
-
-            deliver(frame: frame, capturer: capturer, device: device, options: options)
+            while autoreleasepool(invoking: deliverNextFrame) {}
         }
     }
 
-    /// Runs on `processingQueue`, so a repeated frame can never overtake or displace a new one.
-    private func repeatLastFrameIfIdle() {
-        processingQueue.async { [weak self] in
-            guard let self else { return }
-            let idle = _state.mutate { state -> LastCapture? in
-                guard let last = state.lastCapture, last.isFresh else { return state.lastCapture }
-                state.lastCapture?.isFresh = false
+    private func deliverNextFrame() -> Bool {
+        let next = _state.mutateWithoutObservation { state -> (Capture, UInt64)? in
+            guard let capture = state.pendingCapture else {
+                state.isDrainingFrames = false
                 return nil
             }
-            guard let idle else { return }
-            deliver(frame: LKRTCVideoFrame(buffer: idle.frame.buffer, rotation: idle.frame.rotation, timeStampNs: Self.createTimeStampNs()),
-                    capturer: idle.capturer,
-                    device: nil,
-                    options: idle.options)
+            state.pendingCapture = nil
+            return (capture, state.captureGeneration)
         }
+        guard let (capture, generation) = next else { return false }
+        deliver(capture, generation: generation)
+        return true
     }
 
-    private func deliver(frame: LKRTCVideoFrame,
-                         capturer: LKRTCVideoCapturer,
-                         device: AVCaptureDevice?,
-                         options: VideoCaptureOptions)
-    {
-        var rtcFrame: LKRTCVideoFrame = frame
-        guard var lkFrame: VideoFrame = frame.toLKType() else {
+    /// Repeats only when the drain is idle. A new frame can replace a pending repeat, never vice versa.
+    private func repeatLastFrameIfIdle() {
+        let schedule = _state.mutateWithoutObservation { state in
+            guard state.startStopCounter > 0 else { return false }
+            guard !state.hasFreshCapture else {
+                state.hasFreshCapture = false
+                return false
+            }
+            guard !state.isDrainingFrames, let last = state.lastCapture else { return false }
+
+            let frame = LKRTCVideoFrame(buffer: last.frame.buffer,
+                                        rotation: last.frame.rotation,
+                                        timeStampNs: Self.createTimeStampNs())
+            state.pendingCapture = Capture(frame: frame, capturer: last.capturer, device: nil, options: last.options)
+            state.isDrainingFrames = true
+            return true
+        }
+        if schedule { drainFrames() }
+    }
+
+    private func deliver(_ capture: Capture, generation: UInt64) {
+        var rtcFrame = capture.frame
+        guard var lkFrame = rtcFrame.toLKType() else {
             log("Failed to convert a RTCVideoFrame to VideoFrame.", .error)
             return
         }
@@ -392,12 +409,14 @@ extension VideoCapturer {
             rtcFrame = processedFrame.toRTCType()
         }
 
-        // Resolve real dimensions (apply frame rotation)
-        set(dimensions: Dimensions(width: rtcFrame.width, height: rtcFrame.height).apply(rotation: rtcFrame.rotation))
+        // The processor can return after a stop or a restart.
+        let dimensions = Dimensions(width: rtcFrame.width, height: rtcFrame.height).apply(rotation: rtcFrame.rotation)
+        guard set(dimensions: dimensions, forGeneration: generation) else { return }
 
-        delegate?.capturer(capturer, didCapture: rtcFrame)
+        delegate?.capturer(capture.capturer, didCapture: rtcFrame)
 
         if rendererDelegates.isDelegatesNotEmpty {
+            let (device, options) = (capture.device, capture.options)
             rendererDelegates.notify { [lkFrame] renderer in
                 renderer.render?(frame: lkFrame)
                 renderer.render?(frame: lkFrame, captureDevice: device, captureOptions: options)

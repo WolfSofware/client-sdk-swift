@@ -48,6 +48,7 @@ public class MulticastDelegate<T: Sendable>: NSObject, @unchecked Sendable, Logg
 
     private struct State {
         let delegates = NSHashTable<AnyObject>.weakObjects()
+        var latestNotification: LatestRenderSlot<@Sendable () -> Void>?
     }
 
     private let _queue: DispatchQueue
@@ -92,6 +93,30 @@ public class MulticastDelegate<T: Sendable>: NSObject, @unchecked Sendable, Logg
         _queue.async {
             for delegate in delegates {
                 fnc(delegate)
+            }
+        }
+    }
+
+    /// Notify local video renderers, replacing any frame still waiting for the queue.
+    func notifyLatest(_ fnc: @Sendable @escaping (T) -> Void) {
+        let delivery = _state.mutateWithoutObservation { state -> ([T], LatestRenderSlot<@Sendable () -> Void>)? in
+            let delegates = state.delegates.allObjects.compactMap { $0 as? T }
+            guard !delegates.isEmpty else { return nil }
+            if let slot = state.latestNotification { return (delegates, slot) }
+            let slot = LatestRenderSlot<@Sendable () -> Void>()
+            state.latestNotification = slot
+            return (delegates, slot)
+        }
+        guard let (delegates, slot) = delivery else { return }
+        guard slot.offer({
+            for delegate in delegates {
+                fnc(delegate)
+            }
+        }) else { return }
+
+        _queue.async {
+            while let notify = slot.next() {
+                autoreleasepool(invoking: notify)
             }
         }
     }

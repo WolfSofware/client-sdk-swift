@@ -17,6 +17,7 @@
 import CoreVideo
 import Foundation
 @testable import LiveKit
+import LiveKitWebRTC
 import Testing
 #if canImport(LiveKitTestSupport)
 import LiveKitTestSupport
@@ -25,9 +26,11 @@ import LiveKitTestSupport
 @Suite struct VideoCaptureQueueTests {
     private final class SlowFirstFrame: VideoProcessor, Sendable {
         let entered = StateSync(false)
+        let processed = StateSync<[Int64]>([])
         private let semaphore = DispatchSemaphore(value: 0)
 
         func process(frame: VideoFrame) -> VideoFrame? {
+            processed.mutate { $0.append(frame.timeStampNs) }
             if frame.timeStampNs == 1 {
                 entered.mutate { $0 = true }
                 _ = semaphore.wait(timeout: .now() + .seconds(3))
@@ -40,11 +43,25 @@ import LiveKitTestSupport
 
     private final class Sink: NSObject, VideoRenderer, Sendable {
         let timestamps = StateSync<[Int64]>([])
+        let onFrame: @Sendable (Int64) -> Void
+
+        init(onFrame: @escaping @Sendable (Int64) -> Void = { _ in }) {
+            self.onFrame = onFrame
+        }
 
         @MainActor var isAdaptiveStreamEnabled: Bool { false }
         @MainActor var adaptiveStreamSize: CGSize { .zero }
 
         func render(frame: VideoFrame) {
+            onFrame(frame.timeStampNs)
+            timestamps.mutate { $0.append(frame.timeStampNs) }
+        }
+    }
+
+    private final class Outgoing: NSObject, LKRTCVideoCapturerDelegate, Sendable {
+        let timestamps = StateSync<[Int64]>([])
+
+        func capturer(_: LKRTCVideoCapturer, didCapture frame: LKRTCVideoFrame) {
             timestamps.mutate { $0.append(frame.timeStampNs) }
         }
     }
@@ -74,7 +91,40 @@ import LiveKitTestSupport
         try await poll(timeout: 1, interval: 0.01, for: "latest pending frame is rendered") { sink.timestamps.copy().contains(20) }
         capturer.capture(buffer, timeStampNs: 21)
         try await poll(timeout: 1, interval: 0.01, for: "drain accepts new frames after catching up") { sink.timestamps.copy().contains(21) }
-        #expect(sink.timestamps.copy() == [1, 20, 21])
+        #expect(slow.processed.copy() == [1, 20, 21])
+        #expect(sink.timestamps.copy().suffix(2) == [20, 21])
+    }
+
+    @Test
+    func aBlockedLocalRendererDoesNotDelayWebRTC() async throws {
+        let outgoing = Outgoing()
+        let capturer = BufferCapturer(delegate: outgoing, options: BufferCaptureOptions())
+        let buffer = try makeBuffer()
+        let entered = StateSync(false)
+        let release = DispatchSemaphore(value: 0)
+        let sink = Sink { timestamp in
+            if timestamp == 1 {
+                entered.mutate { $0 = true }
+                _ = release.wait(timeout: .now() + .seconds(3))
+            }
+        }
+        defer { release.signal() }
+        capturer.rendererDelegates.add(delegate: sink)
+
+        capturer.capture(buffer, timeStampNs: 1)
+        try await poll(timeout: 1, interval: 0.01, for: "first local frame held at the renderer") { entered.copy() }
+
+        for timestamp in Int64(2) ... 8 {
+            capturer.capture(buffer, timeStampNs: timestamp)
+            try await poll(timeout: 1, interval: 0.01, for: "frame reaching WebRTC before local rendering unblocks") {
+                outgoing.timestamps.copy().last == timestamp
+            }
+        }
+
+        release.signal()
+        try await poll(timeout: 1, interval: 0.01, for: "latest frame reaches the unblocked renderer") { sink.timestamps.copy().contains(8) }
+        #expect(outgoing.timestamps.copy() == Array(Int64(1) ... 8))
+        #expect(sink.timestamps.copy() == [1, 8])
     }
 
     @Test

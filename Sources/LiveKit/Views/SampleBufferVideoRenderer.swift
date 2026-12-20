@@ -25,12 +25,21 @@ class SampleBufferVideoRenderer: NativeView, Loggable {
     }
 
     private let _state = StateSync(State())
-    private let _sampleBufferDisplayPixelBufferProvider = SampleBufferDisplayPixelBufferProvider()
+    private let pixelBuffers = SampleBufferDisplayPixelBufferProvider()
+    // Set during initialization, before WebRTC can call renderFrame.
+    private nonisolated(unsafe) var submitModernFrame: (@Sendable (LKRTCVideoFrame) -> Void)?
 
     override init(frame: CGRect) {
         sampleBufferDisplayLayer = AVSampleBufferDisplayLayer()
         super.init(frame: frame)
         sampleBufferDisplayLayer.videoGravity = .resizeAspectFill
+        if #available(macOS 14.0, iOS 17.0, tvOS 17.0, visionOS 1.0, *) {
+            let pipeline = SampleBufferFramePipeline(output: sampleBufferDisplayLayer.sampleBufferRenderer,
+                                                     pixelBuffers: pixelBuffers) { [weak self] rotation in
+                self?.updateRotation(rotation)
+            }
+            submitModernFrame = { pipeline.submit($0) }
+        }
         #if os(macOS)
         // this is required for macOS
         wantsLayer = true
@@ -63,54 +72,106 @@ extension SampleBufferVideoRenderer: LKRTCVideoRenderer {
 
     nonisolated func renderFrame(_ frame: LKRTCVideoFrame?) {
         guard let frame else { return }
-
-        guard let pixelBuffer = _sampleBufferDisplayPixelBufferProvider.makePixelBuffer(from: frame.buffer) else {
-            log("pixelBuffer is nil", .error)
+        if let submitModernFrame {
+            submitModernFrame(frame)
             return
         }
 
-        guard let sampleBuffer = CMSampleBuffer.from(pixelBuffer) else {
-            log("Failed to convert CVPixelBuffer to CMSampleBuffer", .error)
-            return
-        }
-
-        let rotation = frame.rotation.toLKType()
-        let didUpdateRotation = _state.mutate {
-            let result = $0.videoRotation != rotation
-            $0.videoRotation = rotation
-            return result
-        }
-
-        Task { @MainActor in
-            self.enqueue(sampleBuffer)
-            if didUpdateRotation {
-                self.setNeedsLayout()
-            }
-        }
-    }
-}
-
-extension SampleBufferVideoRenderer {
-    /// After a failure (format change, display sleep, decode error) the layer
-    /// silently stops showing new frames until it is flushed: frames keep
-    /// arriving, the picture stays frozen. Reset it before enqueueing.
-    @MainActor
-    func enqueue(_ sampleBuffer: CMSampleBuffer) {
-        if #available(macOS 14.0, iOS 17.0, tvOS 17.0, visionOS 1.0, *) {
-            let renderer = sampleBufferDisplayLayer.sampleBufferRenderer
-            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
-                log("Sample buffer renderer \(renderer.status == .failed ? "failed: \(String(describing: renderer.error))" : "needs flush"), flushing", .warning)
-                renderer.flush()
-            }
-            renderer.enqueue(sampleBuffer)
-        } else {
-            let layer = sampleBufferDisplayLayer
+        guard let sampleBuffer = pixelBuffers.makeSampleBuffer(from: frame) else { return }
+        updateRotation(frame.rotation.toLKType())
+        Task { @MainActor [weak self] in
+            guard let layer = self?.sampleBufferDisplayLayer else { return }
             if layer.status == .failed || layer.requiresFlushToResumeDecoding {
-                log("Sample buffer display layer \(layer.status == .failed ? "failed: \(String(describing: layer.error))" : "needs flush"), flushing", .warning)
+                self?.log("Sample buffer display layer needs to be flushed: \(String(describing: layer.error))", .warning)
                 layer.flush()
             }
             layer.enqueue(sampleBuffer)
         }
+    }
+
+    private nonisolated func updateRotation(_ rotation: VideoRotation) {
+        let changed = _state.mutateWithoutObservation { state in
+            guard state.videoRotation != rotation else { return false }
+            state.videoRotation = rotation
+            return true
+        }
+        if changed { Task { @MainActor [weak self] in self?.setNeedsLayout() } }
+    }
+}
+
+/// AVFoundation's video renderer can enqueue off-main. Keep only the newest raw frame while it
+/// is full; in particular, do not crop or wrap frames that the renderer cannot accept.
+@available(macOS 14.0, iOS 17.0, tvOS 17.0, visionOS 1.0, *)
+private final class SampleBufferFramePipeline: @unchecked Sendable, Loggable {
+    private let output: AVSampleBufferVideoRenderer
+    private let pixelBuffers: SampleBufferDisplayPixelBufferProvider
+    private let onPresented: @Sendable (VideoRotation) -> Void
+    private let queue = DispatchQueue(label: "io.livekit.render.samplebuffer", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let frames = LatestRenderSlot<LKRTCVideoFrame>()
+
+    // Confined to queue.
+    private var waitingForOutput = false
+    private var statusObservation: NSKeyValueObservation?
+
+    init(output: AVSampleBufferVideoRenderer, pixelBuffers: SampleBufferDisplayPixelBufferProvider,
+         onPresented: @escaping @Sendable (VideoRotation) -> Void)
+    {
+        self.output = output
+        self.pixelBuffers = pixelBuffers
+        self.onPresented = onPresented
+        statusObservation = output.observe(\.status, options: [.new]) { [weak self] _, change in
+            guard change.newValue == .failed else { return }
+            self?.queue.async { [weak self] in
+                guard let self, frames.resume() else { return }
+                drain()
+            }
+        }
+    }
+
+    deinit {
+        if waitingForOutput { output.stopRequestingMediaData() }
+    }
+
+    func submit(_ frame: LKRTCVideoFrame) {
+        guard frames.offer(frame) else { return }
+        queue.async { [weak self] in self?.drain() }
+    }
+
+    private func drain() {
+        while !frames.finishIfEmpty() {
+            if output.status == .failed || output.requiresFlushToResumeDecoding {
+                log("Sample buffer renderer needs to be flushed: \(String(describing: output.error))", .warning)
+                output.flush()
+            }
+            guard output.isReadyForMoreMediaData else {
+                frames.suspend()
+                waitForOutput()
+                return
+            }
+            stopWaiting()
+            guard let frame = frames.next() else { return }
+            autoreleasepool {
+                guard let sample = pixelBuffers.makeSampleBuffer(from: frame) else { return }
+                output.enqueue(sample)
+                onPresented(frame.rotation.toLKType())
+            }
+        }
+    }
+
+    private func waitForOutput() {
+        guard !waitingForOutput else { return }
+        waitingForOutput = true
+        output.requestMediaDataWhenReady(on: queue) { [weak self] in
+            guard let self, waitingForOutput else { return }
+            stopWaiting()
+            if frames.resume() { drain() }
+        }
+    }
+
+    private func stopWaiting() {
+        guard waitingForOutput else { return }
+        output.stopRequestingMediaData()
+        waitingForOutput = false
     }
 }
 
@@ -143,6 +204,14 @@ final class SampleBufferDisplayPixelBufferProvider: @unchecked Sendable, Loggabl
     }
 
     private let _state = StateSync(State())
+
+    func makeSampleBuffer(from frame: LKRTCVideoFrame) -> CMSampleBuffer? {
+        guard let pixelBuffer = makePixelBuffer(from: frame.buffer), let sample = CMSampleBuffer.from(pixelBuffer) else {
+            log("Failed to prepare a video sample buffer", .error)
+            return nil
+        }
+        return sample
+    }
 
     func makePixelBuffer(from buffer: LKRTCVideoFrameBuffer) -> CVPixelBuffer? {
         if let rtcPixelBuffer = buffer as? LKRTCCVPixelBuffer {

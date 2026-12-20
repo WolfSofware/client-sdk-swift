@@ -415,12 +415,11 @@ extension VideoCapturer {
 
         delegate?.capturer(capture.capturer, didCapture: rtcFrame)
 
-        if rendererDelegates.isDelegatesNotEmpty {
-            let (device, options) = (capture.device, capture.options)
-            rendererDelegates.notify { [lkFrame] renderer in
-                renderer.render?(frame: lkFrame)
-                renderer.render?(frame: lkFrame, captureDevice: device, captureOptions: options)
-            }
+        let (device, options) = (capture.device, capture.options)
+        rendererDelegates.notifyLatest { [weak self, lkFrame] renderer in
+            guard self?._state.captureGeneration == generation else { return }
+            renderer.render?(frame: lkFrame)
+            renderer.render?(frame: lkFrame, captureDevice: device, captureOptions: options)
         }
     }
 }

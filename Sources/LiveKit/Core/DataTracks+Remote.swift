@@ -166,8 +166,7 @@ extension DataTracks {
 }
 
 private extension Livekit_DataTrackInfo {
-    // livekit-ffi 0.13.4 (88705b15): remote/manager.rs::handle_sid_reassigned and
-    // schema.rs::From normalize unspecified/unknown inner encodings to Other; SID is reassigned.
+    // Match Rust's SID reassignment: schema.rs normalizes unspecified and unknown encodings to Other.
     func isRepublication(of previous: Self) -> Bool {
         pubHandle == previous.pubHandle && name == previous.name && encryption == previous.encryption
             && hasSchema == previous.hasSchema && schema.name == previous.schema.name

@@ -33,8 +33,8 @@ let package = Package(
         // Вольют #292 — возвращаемся на livekit/webrtc-xcframework.
         .binaryTarget(
             name: "LiveKitWebRTC",
-            url: "https://github.com/WolfSofware/webrtc-build/releases/download/wolf-150.7871.10-lts-custom-audio-apm.1/LiveKitWebRTC.xcframework.zip",
-            checksum: "bef00ecf92bbe3c1bb4a7eebb57ab5c648035f43d569f740916ed1bec3cf7427",
+            url: "https://github.com/WolfSofware/webrtc-build/releases/download/wolf-150.7871.10-lts-custom-audio-apm.2/LiveKitWebRTC.xcframework.zip",
+            checksum: "977809a02c0b4a1984fbcfc08a02ed3254fd4dca1560e9358102f1279ed2504d",
         ),
         .target(
             name: "CLiveKitProto",
